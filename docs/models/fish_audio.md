@@ -72,6 +72,73 @@ only new PCM audio, not a growing prefix. See the [server API](../../app/server/
 for the streaming response format. The complete text is supplied up front;
 this is output streaming, not incremental text input.
 
+### Experimental continuous streaming batches
+
+With the CUDA or HIP fast sampler, one server can advance independent SSE or
+raw PCM streams on each AR step. Start with two slots and a zero wait:
+
+```bash
+./build/linux-cuda-release/bin/audiocpp_server \
+  --host 127.0.0.1 --port 8092 --backend cuda \
+  --family fish_audio --task tts --mode streaming --model-id fish-s2-pro \
+  --model models/fish-audio-s2-pro/fish-audio-s2-pro-q8_0.gguf \
+  --voice-dir "$PWD/voices" --no-ui --log \
+  --session-option fish_audio.reference_cache_slots=4 \
+  --session-option fish_audio.reference_cache_dir="$PWD/cache/fish-voices" \
+  --continuous-batching --max-batch-size 2 --max-batch-wait-ms 0
+```
+
+Keep the same GPU selection as for a single stream. The switch implies
+`--parallel-jobs` and sets the selected model's HTTP slots. Without it,
+the default single-request path stays available. When using JSON instead,
+pass `--parallel-jobs`, set the model's `slots` to 2 and put
+`"fish_audio.batch_size": "2"` in its `session_options`.
+Check `GET /v1/models` after loading for `slots` and `max_parallel_slots`.
+
+- Width is 2, 3 or 4. Width 3 uses a four-row graph. The graph width stays
+  fixed even with a single active client. New requests join between steps.
+  Additional HTTP requests queue when all slots are leased.
+- The optional wait (0–1000 ms) applies only to an idle scheduler. Prefill
+  is synchronous on the AR worker and can delay an active stream. Measure
+  both time to first audio and gaps between chunks before deployment.
+- Each session owns its tokenizer, reference cache, DAC graphs, stream
+  history and event sink. Device weights are shared. Each active AR row
+  has its own KV positions, seed, sampling history and token budget.
+  A slow consumer pauses at eight queued code frames. A failed socket
+  write cancels its row at a step boundary. A shared graph error fails
+  the active batch. An in-flight GPU operation cannot be interrupted.
+- Use `top_k` from 1 to 256. Keep `fish_audio.mem_saver` disabled.
+  `--session-option fish_audio.batch_context=2048` reserves 2048 KV rows
+  per physical lane by default. The prompt (including voice/previous turn)
+  plus generation budget must fit. Reduce the token budget for short
+  replies or raise the context if memory permits. A larger batch needs
+  additional memory even when idle. Neither capacity nor real-time
+  playback on a particular GPU is guaranteed.
+
+Run the standard-library benchmark while the server is running:
+
+```bash
+python3 tests/fish_audio/benchmark_streams.py --gpu 0 --max-clients 2 --stagger-ms 200 --check-disconnect
+```
+
+Use the physical GPU index or UUID from `nvidia-smi` for `--gpu`. Optional
+`--voice ID` selects a registered voice. By default the test sweeps one
+through four clients, including queuing above capacity. JSON lines report
+first PCM latency, maximum gap, estimated startup buffer needed for
+continuous playback, audio duration, wall time and RTF per client. The
+peak is sampled device-wide memory in MiB, or null without NVIDIA tools.
+Overlap is the common interval between all clients' first and last PCM
+deltas. It can be zero for very short or queued responses. The disconnect
+probe closes one response early and checks a peer and a subsequent request.
+
+For the scheduler test alone, compile
+`tests/fish_audio/continuous_batch_test.cpp` with C++17 and pthreads.
+With `ENGINE_BUILD_MODEL_TESTS=ON`, run CTest with
+`-R fish_audio_continuous`. The CUDA integration test additionally requires
+`AUDIOCPP_FISH_AUDIO_TEST_MODEL` set to a local GGUF path at configure time.
+It pauses a stream, disconnects another, reuses both slots and verifies
+that the PCM deltas match each completed result.
+
 ## Native Batching
 
 Offline Fish Audio sessions implement native batching

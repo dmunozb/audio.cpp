@@ -439,6 +439,10 @@ endif()
 
 # fish_audio
 if (fish_audio IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_executable(fish_audio_continuous_batch_test tests/fish_audio/continuous_batch_test.cpp)
+    target_link_libraries(fish_audio_continuous_batch_test PRIVATE Threads::Threads)
+    add_test(NAME fish_audio_continuous_batch COMMAND fish_audio_continuous_batch_test)
+    set_tests_properties(fish_audio_continuous_batch PROPERTIES TIMEOUT 30)
     add_engine_test(fish_audio_text_chunk_mode_test tests/fish_audio/text_chunk_mode_test.cpp)
     add_engine_test_target(fish_codes_parity_probe tests/fish_audio/fish_codes_parity_probe.cpp)
     set(AUDIOCPP_FISH_AUDIO_TEST_MODEL "" CACHE FILEPATH "Local Fish Audio S2 GGUF for the native batching test")
@@ -451,6 +455,13 @@ if (fish_audio IN_LIST AUDIOCPP_LINKED_MODELS)
         add_engine_test_target(fish_audio_batch_alloc_failure_test tests/fish_audio/batch_alloc_failure_test.cpp)
         target_link_options(fish_audio_batch_alloc_failure_test PRIVATE
             "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaFree")
+    endif()
+    if (ENGINE_ENABLE_CUDA AND AUDIOCPP_FISH_AUDIO_TEST_MODEL)
+        add_engine_test_target(fish_audio_continuous_stream_test tests/fish_audio/continuous_stream_test.cpp)
+        target_link_libraries(fish_audio_continuous_stream_test PRIVATE Threads::Threads)
+        add_test(NAME fish_audio_continuous_stream COMMAND fish_audio_continuous_stream_test
+            "${AUDIOCPP_FISH_AUDIO_TEST_MODEL}")
+        set_tests_properties(fish_audio_continuous_stream PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
     endif()
     if (AUDIOCPP_FISH_AUDIO_TEST_MODEL)
         add_test(NAME fish_audio_batch COMMAND fish_audio_batch_test
