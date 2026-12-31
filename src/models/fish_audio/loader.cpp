@@ -45,6 +45,9 @@ runtime::ModelCliInterface cli(const FishAudioAssets &) {
         {"seed", "N", "Sampling seed for reproducible output; omitted uses a random seed.", false, std::nullopt, "0"},
     };
     out.session_options = {
+        {"fish_audio.batch_size", "n", "Experimental streaming AR lanes; 1 disables batching.", false, "1", "1", "4"},
+        {"fish_audio.batch_wait_ms", "ms", "Coalesce arrivals only on an idle scheduler.", false, "0", "0", "1000"},
+        {"fish_audio.batch_context", "n", "KV rows per streaming lane, including prompt and token budget.", false, "2048", "2"},
         {"fish_audio.lora", "path", "Prepared Fish Speech adapter checkpoint; merged into slow/fast decoder and embedding weights at session creation. Codec weights are unchanged.", false},
         {"fish_audio.lora_scale", "float", "Multiplier for the adapter's alpha/r scaling; default 1.", false, "1"},
         {"fish_audio.mem_saver", "true|false", "Release cached AR runtime graphs after each request; default false.", false, "false"},

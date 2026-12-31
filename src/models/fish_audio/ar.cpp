@@ -1,5 +1,6 @@
 #include "engine/models/fish_audio/ar.h"
 
+#include "continuous_batch.h"
 #include "discrete_sampling.h"
 
 #include "engine/framework/core/backend_weight_store.h"
@@ -1037,6 +1038,7 @@ public:
 
     ~Impl() {
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+        continuous_.reset(); // join before destroying any device graph
         batch_step_graph_.reset();
         batch_fast_graph_.reset();
 #endif
@@ -1044,6 +1046,30 @@ public:
         step_graph_.reset();
         fast_graph_.reset();
         runtime_.reset();
+    }
+
+    void enable_continuous_batching(size_t width, int64_t wait_ms, int64_t context) {
+#ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+        if (continuous_ || width < 2 || width > 4 || wait_ms < 0 || wait_ms > 1000 ||
+            context < 2 || context > runtime_->assets().config.text.max_seq_len ||
+            !supports_batch(FishAudioGenerationOptions{})) {
+            throw std::invalid_argument("invalid Fish streaming batch configuration or missing device sampler");
+        }
+        context_ = context;
+        const int64_t batch = width == 2 ? 2 : 4;
+        FishARProfile profile;
+        ensure_batch_graphs(batch, context, profile);
+        batch_step_graph_->reset();
+        batch_step_graph_->finish_prefill(std::vector<int64_t>(batch, 0));
+        stream_state_.resize(batch);
+        continuous_ = std::make_unique<StreamBatch>(width, std::chrono::milliseconds(wait_ms),
+            [this](const auto & turn) { stream_step(turn); });
+#else
+        (void) width;
+        (void) wait_ms;
+        (void) context;
+        throw std::runtime_error("Fish streaming batches require the CUDA or HIP fast-AR sampler");
+#endif
     }
 
     engine::codecs::FishDacCodes generate(
@@ -1061,6 +1087,20 @@ public:
         if (max_new_tokens <= 0) {
             throw std::runtime_error("Fish Audio prompt leaves no room for generated tokens");
         }
+#ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+        if (continuous_) {
+            if (!supports_batch(options) || prompt.steps <= 0 || prompt.steps + max_new_tokens > context_) {
+                throw std::invalid_argument("Fish streaming batch needs top_k 1..256 and prompt + max_new_tokens "
+                                            "within fish_audio.batch_context");
+            }
+            std::vector<int32_t> frames;
+            continuous_->run({prompt, options, max_new_tokens}, [&](const std::vector<int32_t> & frame) {
+                frames.insert(frames.end(), frame.begin(), frame.end());
+                if (on_frame) on_frame(frame);
+            });
+            return codes_from_frames(frames);
+        }
+#endif
         // Prefill writes into the reusable step KV cache; rebuild the copy graph for each request.
         prefill_graph_.reset();
         ensure_fast_graph(profile);
@@ -1144,6 +1184,7 @@ public:
         (void) on_done;
         throw std::runtime_error("Fish Audio native batching needs the CUDA or HIP fast-AR sampler");
 #else
+        if (continuous_) throw std::logic_error("cannot run an offline batch on a streaming scheduler");
         const auto & assets = runtime_->assets();
         const auto & config = assets.config;
         const auto & weights = runtime_->weights();
@@ -1235,9 +1276,6 @@ public:
         std::vector<float> inputs(static_cast<size_t>(batch * config.text.dim), 0.0F);
         std::vector<bool> active(static_cast<size_t>(batch), false);
         BatchStepGraph::Output step_out;
-        const auto & full = config;
-        const int64_t sem_begin = std::max<int64_t>(0, full.semantic_start_token_id);
-        const int64_t sem_end = std::min<int64_t>(full.text.vocab_size - 1, full.semantic_end_token_id);
         while (remaining > 0) {
             for (size_t lane = 0; lane < lanes; ++lane) {
                 if (state[lane].active && state[lane].frames >= max_new_tokens[lane]) {
@@ -1261,24 +1299,7 @@ public:
             }
             profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             step.run(inputs, active, profile, step_out);
-            // Each lane's semantic logits (and im_end) at their vocabulary positions; apply_semantic_bias masks the rest.
-            const int64_t rows = step.lm_rows();
-            const int64_t row_begin = step.lm_row_begin();
-            for (size_t lane = 0; lane < lanes; ++lane) {
-                if (!state[lane].active) {
-                    continue;
-                }
-                auto & logits = slow_logits[lane];
-                logits.assign(static_cast<size_t>(full.text.vocab_size), -std::numeric_limits<float>::infinity());
-                const float * lane_rows = step_out.logits.data() + lane * static_cast<size_t>(rows);
-                if (sem_end >= sem_begin) {
-                    std::copy_n(lane_rows + (sem_begin - row_begin), sem_end - sem_begin + 1, logits.begin() + sem_begin);
-                }
-                const int64_t im_end = full.im_end_token_id;
-                if (im_end >= 0 && im_end < full.text.vocab_size && (im_end < sem_begin || im_end > sem_end)) {
-                    logits[static_cast<size_t>(im_end)] = lane_rows[im_end - row_begin];
-                }
-            }
+            project_batch_logits(step, step_out, state, slow_logits);
             sample_frames_batch(slow_logits, step_out.hidden, options, state, true, profile);
             keep_frames();
         }
@@ -1292,6 +1313,7 @@ public:
 
     void release_runtime_graphs() {
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+        if (continuous_) return; // the graphs also hold other live requests' KV state
         batch_step_graph_.reset();
         batch_fast_graph_.reset();
 #endif
@@ -2313,6 +2335,16 @@ private:
         // Empties every lane before a new batch.
         void reset() { cache_.clear_on_backend(); }
 
+        // Rewind only the replaced lane. truncate(0) changes metadata, never K/V.
+        // Restore the exact cursors of running and backpressured lanes and mask
+        // all stale rows left behind by the previous occupant.
+        void replace_prefix(size_t lane, int64_t steps) {
+            auto lengths = cache_.valid_steps_by_batch();
+            lengths.at(lane) = steps;
+            cache_.truncate(0);
+            finish_prefill(lengths);
+        }
+
         // steps[lane]: the prompt rows prefilled into that lane (0 for a lane without a sequence, which keeps row 0
         // visible so its attention stays finite).
         void finish_prefill(const std::vector<int64_t> & steps) {
@@ -2660,6 +2692,105 @@ private:
         bool active = false;
     };
 
+    struct StreamInput {
+        FishAudioPrompt prompt;
+        FishAudioGenerationOptions options;
+        int64_t limit;
+    };
+    using StreamBatch = detail::ContinuousBatch<StreamInput, std::vector<int32_t>>;
+
+    void project_batch_logits(const BatchStepGraph & step, const BatchStepGraph::Output & step_out,
+                              const std::vector<BatchLane> & state,
+                              std::vector<std::vector<float>> & slow_logits) const {
+        const auto & config = runtime_->assets().config;
+        const auto & full = config;
+        const int64_t sem_begin = std::max<int64_t>(0, full.semantic_start_token_id);
+        const int64_t sem_end = std::min<int64_t>(full.text.vocab_size - 1, full.semantic_end_token_id);
+        // Each lane's semantic logits (and im_end) at their vocabulary positions; apply_semantic_bias masks the rest.
+        const int64_t rows = step.lm_rows();
+        const int64_t row_begin = step.lm_row_begin();
+        for (size_t lane = 0; lane < state.size(); ++lane) {
+            if (!state[lane].active) {
+                continue;
+            }
+            auto & logits = slow_logits[lane];
+            logits.assign(static_cast<size_t>(full.text.vocab_size), -std::numeric_limits<float>::infinity());
+            const float * lane_rows = step_out.logits.data() + lane * static_cast<size_t>(rows);
+            if (sem_end >= sem_begin) {
+                std::copy_n(lane_rows + (sem_begin - row_begin), sem_end - sem_begin + 1, logits.begin() + sem_begin);
+            }
+            const int64_t im_end = full.im_end_token_id;
+            if (im_end >= 0 && im_end < full.text.vocab_size && (im_end < sem_begin || im_end > sem_end)) {
+                logits[static_cast<size_t>(im_end)] = lane_rows[im_end - row_begin];
+            }
+        }
+    }
+
+    // Called by one AR worker. An occupied lane stays at the same physical KV
+    // offset until EOS, cancellation or the token limit. A paused lane owns
+    // its cache and sampler but skips this turn.
+    void stream_step(const std::vector<StreamBatch::Lane *> & turn) {
+        auto & step = *batch_step_graph_;
+        auto & state = stream_state_;
+        const auto & config = runtime_->assets().config;
+        const auto & weights = runtime_->weights();
+        const auto dim = static_cast<size_t>(config.text.dim);
+        const auto width = state.size();
+        FishARProfile profile;
+        std::vector<FishAudioGenerationOptions> options(width);
+        std::vector<std::vector<float>> logits(width);
+        std::vector<float> embeddings(width * dim, 0.0F);
+        std::vector<bool> advancing(width, false);
+        for (size_t i = 0; i < width; ++i) {
+            auto & lane = state[i];
+            lane.active = i < turn.size() && turn[i] && !turn[i]->first;
+            if (!lane.active) continue;
+            advancing[i] = true;
+            const auto input = build_slow_embedding_for_frame(config, weights, lane.frame);
+            std::copy(input.begin(), input.end(), embeddings.begin() + i * dim);
+            // As in generate(), only publish a frame once the next step starts.
+            turn[i]->output.emplace(lane.frame.begin() + 1, lane.frame.end());
+        }
+        BatchStepGraph::Output out;
+        if (std::any_of(advancing.begin(), advancing.end(), [](bool flag) { return flag; })) {
+            step.run(embeddings, advancing, profile, out);
+            project_batch_logits(step, out, state, logits);
+        } else {
+            out.hidden.assign(width * dim, 0.0F);
+        }
+        // Prefill after the step so dummy writes cannot overwrite a new prompt.
+        // Mix first-frame hidden states with continuing rows in one fast pass.
+        size_t active = 0;
+        for (size_t i = 0; i < turn.size(); ++i) {
+            if (!turn[i]) continue;
+            ++active;
+            options[i] = turn[i]->input.options;
+            if (!turn[i]->first) continue;
+            auto & lane = state[i];
+            lane = BatchLane{};
+            lane.active = true;
+            lane.sample.seed = options[i].seed;
+            lane.sample.rng.seed(options[i].seed);
+            lane.sample.previous_main.assign(static_cast<size_t>(kRasWindow), 0);
+            const auto & prompt = turn[i]->input.prompt;
+            const auto input = build_slow_embeddings(config, weights, prompt.matrix.data(), prompt.steps);
+            PrefillGraph prefill(runtime_, prompt.steps, step.prefill_target_cache(static_cast<int64_t>(i)));
+            auto first = prefill.run(input, profile);
+            logits[i] = std::move(first.forward.logits);
+            std::copy(first.forward.hidden.begin(), first.forward.hidden.end(), out.hidden.begin() + i * dim);
+            step.replace_prefix(i, prompt.steps);
+            engine::debug::trace_log_scalar("fish_audio.stream.admit_lane", static_cast<int64_t>(i));
+        }
+        engine::debug::trace_log_scalar("fish_audio.stream.active", static_cast<int64_t>(active));
+        sample_frames_batch(logits, out.hidden, options, state, true, profile);
+        for (size_t i = 0; i < turn.size(); ++i) {
+            if (!turn[i]) continue;
+            auto & lane = state[i];
+            ++lane.frames;
+            turn[i]->last = lane.frame.front() == im_end_id() || lane.frames >= turn[i]->input.limit;
+        }
+    }
+
     void ensure_batch_graphs(int64_t batch, int64_t capacity, FishARProfile & profile) {
         if (!batch_fast_graph_ || batch_fast_graph_->batch() != batch) {
             const auto build_start = Clock::now();
@@ -2701,7 +2832,8 @@ private:
                 continue;
             }
             state.frame.assign(static_cast<size_t>(codebooks + 1), 0);
-            const int32_t main_token = sample_main_token(slow_logits[lane], options[lane], state.sample, apply_ras, profile);
+            const int32_t main_token = sample_main_token(slow_logits[lane], options[lane], state.sample,
+                                                         apply_ras && state.frames > 0, profile);
             state.frame[0] = main_token;
             if (!is_semantic_token(config, main_token)) {
                 continue;
@@ -2985,6 +3117,9 @@ private:
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
     std::unique_ptr<BatchStepGraph> batch_step_graph_;
     std::unique_ptr<BatchFastGraph> batch_fast_graph_;
+    int64_t context_ = 0;
+    std::vector<BatchLane> stream_state_;
+    std::unique_ptr<StreamBatch> continuous_;
 #endif
 };
 
@@ -3004,6 +3139,10 @@ FishAudioDualARRuntime::FishAudioDualARRuntime(
           weight_storage_type)) {}
 
 FishAudioDualARRuntime::~FishAudioDualARRuntime() = default;
+
+void FishAudioDualARRuntime::enable_continuous_batching(size_t width, int64_t wait_ms, int64_t context) {
+    impl_->enable_continuous_batching(width, wait_ms, context);
+}
 
 engine::codecs::FishDacCodes FishAudioDualARRuntime::generate(
     const FishAudioPrompt & prompt,

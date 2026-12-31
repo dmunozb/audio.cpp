@@ -30,6 +30,8 @@ public:
         const FishAudioPrompt & prompt,
         const FishAudioGenerationOptions & options,
         const std::function<void(const std::vector<int32_t> &)> & on_frame = {});
+    // Enable before sharing this runtime between streaming sessions.
+    void enable_continuous_batching(size_t width, int64_t wait_ms, int64_t context);
     void release_runtime_graphs();
 
     // Whether generate_batch() can run requests with these options: CUDA or HIP with the device fast-AR sampler,

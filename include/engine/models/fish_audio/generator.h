@@ -29,7 +29,7 @@ public:
 
     FishAudioGenerator(
         std::shared_ptr<const FishAudioAssets> assets,
-        std::unique_ptr<FishAudioDualARRuntime> ar,
+        std::shared_ptr<FishAudioDualARRuntime> ar,
         std::unique_ptr<engine::codecs::FishDacCodecRuntime> codec);
     ~FishAudioGenerator();
 
@@ -59,7 +59,7 @@ private:
     std::shared_ptr<const FishAudioAssets> assets_;
     FishAudioTextTokenizer tokenizer_;
     FishAudioPromptBuilder prompt_builder_;
-    std::unique_ptr<FishAudioDualARRuntime> ar_;
+    std::shared_ptr<FishAudioDualARRuntime> ar_;
     std::unique_ptr<engine::codecs::FishDacCodecRuntime> codec_;
     int64_t codec_window_frames_ = kDefaultCodecWindowFrames;
     bool codec_overlap_ = false;

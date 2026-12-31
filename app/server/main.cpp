@@ -148,6 +148,9 @@ void print_help() {
         << "                [--log] [--log-file <path>] [--load-progress 0|1]\n"
         << "                [--cors-origins <origins>] [--resample-kernel-cache-mb <mb>]\n"
         << "  --version                        print build version, commit, compiler, platform, and enabled backends\n"
+        << "  --continuous-batching            experimental Fish Audio streaming; enables --parallel-jobs\n"
+        << "  --max-batch-size <2..4>          maximum Fish streams (default 2)\n"
+        << "  --max-batch-wait-ms <0..1000>    idle coalescing window (default 0)\n"
         << "  --parallel-jobs                  opt into the experimental parallel runtime; per-model slots default to 1\n"
         << "  --ui                             serve the embedded WebUI\n"
         << "  --no-ui                          disable the embedded WebUI\n"
@@ -255,7 +258,11 @@ int main(int argc, char ** argv) {
             print_help();
             return 0;
         }
-        const bool parallel_jobs = has_arg(argc, argv, "--parallel-jobs");
+        const bool continuous = has_arg(argc, argv, "--continuous-batching");
+        const bool parallel_jobs = continuous || has_arg(argc, argv, "--parallel-jobs");
+        if (!continuous && (has_arg(argc, argv, "--max-batch-size") || has_arg(argc, argv, "--max-batch-wait-ms"))) {
+            throw std::invalid_argument("batch sizing flags require --continuous-batching");
+        }
         if (parallel_jobs) { engine::io::json::enable_serialized_json_parsing(); }
         const auto config_path = arg_value(argc, argv, "--config");
         const bool ui_requested = has_arg(argc, argv, "--ui");
@@ -391,6 +398,30 @@ int main(int argc, char ** argv) {
             config.frontend_options[std::move(key)] = std::move(value);
         }
         minitts::server::apply_model_cli_options(config, argc, argv);
+        if (continuous) {
+            const auto number = [&](const char * name, int fallback) {
+                if (!has_arg(argc, argv, name)) return fallback;
+                return minitts::cli::parse_non_negative_int(arg_value(argc, argv, name).value_or(""), name);
+            };
+            const int width = number("--max-batch-size", 2);
+            const int wait = number("--max-batch-wait-ms", 0);
+            if (width < 2 || width > 4 || wait > 1000) {
+                throw std::invalid_argument("expected --max-batch-size 2..4 and --max-batch-wait-ms 0..1000");
+            }
+            const auto target = arg_value(argc, argv, "--model-id");
+            int matches = 0;
+            for (auto & model : config.models) {
+                if (model.family != "fish_audio" || model.mode != "streaming" || (target && model.id != *target)) continue;
+                ++matches;
+                model.slots = width;
+                model.session_options["fish_audio.batch_size"] = std::to_string(width);
+                model.session_options["fish_audio.batch_wait_ms"] = std::to_string(wait);
+            }
+            if (matches != 1) {
+                throw std::invalid_argument("--continuous-batching requires one streaming fish_audio model; "
+                                            "select it with --model-id when necessary");
+            }
+        }
         minitts::server::resolve_server_devices(config);
         if (has_arg(argc, argv, "--eager-load-thread")) {
             config.eager_load_thread = true;
@@ -450,8 +481,8 @@ int main(int argc, char ** argv) {
             std::cerr
                 << "WARNING: --parallel-jobs enables EXPERIMENTAL server behavior.\n"
                 << "Validated scope: controlled CPU session/queue lifecycle tests and representative\n"
-                << "CUDA/Vulkan capacity-one cold/warm inference. No catalogue multi-slot models\n"
-                << "are admitted by this framework PR. Reconfiguration, unload/eviction, disconnect\n"
+                << "CUDA/Vulkan capacity-one cold/warm inference. Fish continuous batching\n"
+                << "is experimental. Reconfiguration, unload/eviction, disconnect\n"
                 << "and shutdown have partial test coverage; real concurrent GPU streams/batches,\n"
                 << "Metal model execution and hung-backend cancellation remain unverified.\n"
                 << "See docs/maintainers/parallel_server_behavior_contract.md for tested scopes\n"

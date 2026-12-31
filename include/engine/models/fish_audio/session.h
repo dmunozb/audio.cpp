@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/runtime/cache_slots.h"
+#include "engine/framework/runtime/parallel_session.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/framework/runtime/streaming_tts_session.h"
 #include "engine/models/fish_audio/assets.h"
@@ -21,13 +22,16 @@ FishAudioGenerationOptions generation_options_from_request(const runtime::TaskRe
 
 class FishAudioSession final : public runtime::RuntimeSessionBase, public runtime::IOfflineVoiceTaskSession,
                                public runtime::IBatchedOfflineVoiceTaskSession,
-                               public runtime::StreamingTtsSessionBase {
+                               public runtime::StreamingTtsSessionBase,
+                               public runtime::IParallelVoiceTaskSessionFactory {
 public:
     FishAudioSession(
         runtime::TaskSpec task,
         runtime::SessionOptions options,
         std::shared_ptr<const FishAudioAssets> assets);
     ~FishAudioSession() override;
+    size_t parallel_session_capacity() const noexcept override { return width_; }
+    std::unique_ptr<runtime::IVoiceTaskSession> create_parallel_session() const override;
 
     std::string family() const override;
     runtime::VoiceTaskKind task_kind() const override;
@@ -41,6 +45,8 @@ public:
     void run_batch(const std::vector<runtime::TaskRequest> & requests, const ResultCallback & on_result) override;
 
 private:
+    FishAudioSession(runtime::TaskSpec task, runtime::SessionOptions options,
+                     std::shared_ptr<const FishAudioAssets> assets, const FishAudioSession * primary);
     runtime::TaskResult generate_stream(const runtime::TaskRequest & request) override;
     void reset_stream_state() override {}
     runtime::TaskResult synthesize(const runtime::TaskRequest & request, bool streaming);
@@ -66,6 +72,9 @@ private:
 
     runtime::TaskSpec task_;
     std::shared_ptr<const FishAudioAssets> assets_;
+    size_t width_ = 1;
+    std::shared_ptr<FishAudioDualARRuntime> ar_;
+    std::shared_ptr<const engine::codecs::FishDacCodecComponent> codec_weights_;
     std::unique_ptr<FishAudioGenerator> generator_;
     std::optional<FishAudioRequest> defaults_;
     runtime::CacheSlots<ReferenceCacheKey, ReferenceCacheEntry, ReferenceCacheKeyEqual> reference_cache_;

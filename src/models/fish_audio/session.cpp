@@ -368,9 +368,21 @@ FishAudioSession::FishAudioSession(
     runtime::TaskSpec task,
     runtime::SessionOptions options,
     std::shared_ptr<const FishAudioAssets> assets)
+    : FishAudioSession(task, std::move(options), std::move(assets), nullptr) {}
+
+std::unique_ptr<runtime::IVoiceTaskSession> FishAudioSession::create_parallel_session() const {
+    if (width_ == 1) throw std::logic_error("Fish continuous batching is disabled");
+    return std::unique_ptr<FishAudioSession>(new FishAudioSession(task_, options(), assets_, this));
+}
+
+FishAudioSession::FishAudioSession(
+    runtime::TaskSpec task,
+    runtime::SessionOptions options,
+    std::shared_ptr<const FishAudioAssets> assets,
+    const FishAudioSession * primary)
     : RuntimeSessionBase(options),
       task_(task),
-      assets_(require_assets(std::move(assets), options)),
+      assets_(primary ? primary->assets_ : require_assets(std::move(assets), options)),
       reference_cache_(resolve_reference_cache_slots(this->options())) {
     if ((task_.task != runtime::VoiceTaskKind::Tts &&
          task_.task != runtime::VoiceTaskKind::VoiceCloning) ||
@@ -384,13 +396,16 @@ FishAudioSession::FishAudioSession(
     validate_ar_weight_storage(ar_weight_type, "fish_audio.weight_type");
     validate_codec_weight_storage(codec_weight_type, "fish_audio.codec_weight_type");
     const int threads = options.backend.threads > 0 ? options.backend.threads : 1;
-    auto ar = std::make_unique<FishAudioDualARRuntime>(
-        assets_,
-        options.backend,
-        threads,
-        runtime::parse_size_mb_option(options.options, {"fish_audio.ar_graph_arena_mb"}, kDefaultArGraphArenaBytes),
-        runtime::parse_size_mb_option(options.options, {"fish_audio.ar_weight_context_mb"}, kDefaultArWeightContextBytes),
-        ar_weight_type);
+    const auto width = runtime::parse_i64_option(options.options, {"fish_audio.batch_size"}).value_or(1);
+    const auto wait_ms = runtime::parse_i64_option(options.options, {"fish_audio.batch_wait_ms"}).value_or(0);
+    const auto context = runtime::parse_i64_option(options.options, {"fish_audio.batch_context"}).value_or(2048);
+    if (width < 1 || width > FishAudioDualARRuntime::kMaxBatch || wait_ms < 0 || wait_ms > 1000) {
+        throw std::invalid_argument("Fish batch size must be 1..4 and wait must be 0..1000 ms");
+    }
+    width_ = static_cast<size_t>(width);
+    if (width_ > 1 && (task.mode != runtime::RunMode::Streaming || mem_saver_from_options(options))) {
+        throw std::invalid_argument("Fish continuous batching requires streaming mode with mem_saver disabled");
+    }
     engine::codecs::FishDacCodecRuntimeOptions codec_options;
     codec_options.graph_arena_bytes =
         runtime::parse_size_mb_option(options.options, {"fish_audio.codec_graph_arena_mb"}, kDefaultCodecGraphArenaBytes);
@@ -407,21 +422,35 @@ FishAudioSession::FishAudioSession(
         codec_options.fused_snake = runtime::parse_bool_option(*value, "fish_audio.codec_fused_snake");
     }
     core::ExecutionContext codec_execution(options.backend);
-    auto codec_component = engine::codecs::FishDacCodecComponent::load_from_tensor_source(
-        assets_->codec_weights,
-        assets_->config.codec,
-        engine::codecs::FishDacCodecWeightBinding{},
-        codec_execution.backend(),
-        codec_execution.backend_type(),
-        codec_options);
+    if (primary) {
+        ar_ = primary->ar_;
+        codec_weights_ = primary->codec_weights_;
+    } else {
+        ar_ = std::make_shared<FishAudioDualARRuntime>(
+            assets_,
+            options.backend,
+            threads,
+            runtime::parse_size_mb_option(options.options, {"fish_audio.ar_graph_arena_mb"}, kDefaultArGraphArenaBytes),
+            runtime::parse_size_mb_option(options.options, {"fish_audio.ar_weight_context_mb"}, kDefaultArWeightContextBytes),
+            ar_weight_type);
+        codec_weights_ = engine::codecs::FishDacCodecComponent::load_from_tensor_source(
+            assets_->codec_weights,
+            assets_->config.codec,
+            engine::codecs::FishDacCodecWeightBinding{},
+            codec_execution.backend(),
+            codec_execution.backend_type(),
+            codec_options);
+        if (width_ > 1) ar_->enable_continuous_batching(width_, wait_ms, context);
+    }
+    // Execution state (including the DAC history) belongs to this HTTP slot.
     auto codec = std::make_unique<engine::codecs::FishDacCodecRuntime>(
-        std::move(codec_component),
+        codec_weights_,
         options.backend,
         threads,
         codec_options.graph_arena_bytes);
     generator_ = std::make_unique<FishAudioGenerator>(
         assets_,
-        std::move(ar),
+        ar_,
         std::move(codec));
     generator_->set_codec_window_frames(runtime::parse_i64_option(options.options, {"fish_audio.codec_window_frames"})
                                             .value_or(FishAudioGenerator::kDefaultCodecWindowFrames));
@@ -446,8 +475,10 @@ FishAudioSession::FishAudioSession(
                 "Disk cache setup failed: " + std::string(error.what()));
         }
     }
-    assets_->model_weights->release_storage();
-    assets_->codec_weights->release_storage();
+    if (!primary) {
+        assets_->model_weights->release_storage();
+        assets_->codec_weights->release_storage();
+    }
 }
 
 FishAudioSession::~FishAudioSession() = default;
